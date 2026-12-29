@@ -95,6 +95,8 @@
   .cast-item:hover { background: var(--surface-0); }
   .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; background: transparent; }
   .cast-item .name { flex: 1; }
+  .cast-item .roles { display: block; font-size: 11px; color: var(--text-muted); }
+  .crew-head { margin-top: 16px; }
   .cast-item .spin { font-size: 11px; color: var(--text-muted); }
   .goto {
     display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; flex: none;
@@ -210,12 +212,12 @@
       <label id="hide-source-wrap"><input type="checkbox" id="hide-source"> Hide current film</label>
       <label><input type="checkbox" id="films-only" checked> Films only (no TV)</label>
     </div>
-    <div id="viz-empty">Select one or more cast members to map their filmographies.<br>Select two or more to surface recurring co-stars.</div>
+    <div id="viz-empty">Select one or more people to map their filmographies.<br>Select two or more to surface recurring collaborators.</div>
   </section>
 
   <aside id="shared-panel">
     <h2>Shared films</h2>
-    <div id="shared"><p class="muted">Films that two or more selected actors appear in will be listed here.</p></div>
+    <div id="shared"><p class="muted">Films that two or more selected people worked on will be listed here.</p></div>
   </aside>
 </main>
 
@@ -228,6 +230,26 @@ const SPARQL = 'https://query.wikidata.org/sparql';
 const API = 'https://www.wikidata.org/w/api.php';
 const LANG = 'en,mul';
 const SLOTS = 8;
+
+// The credit roles that the app reads. A film's people list and a person's
+// filmography include all of these roles, not only the cast.
+const ROLES = [
+  { key: 'cast', prop: 'P161', label: 'Cast' },
+  { key: 'director', prop: 'P57', label: 'Director' },
+  { key: 'writer', prop: 'P58', label: 'Writer' },
+  { key: 'producer', prop: 'P162', label: 'Producer' },
+  { key: 'cinematographer', prop: 'P344', label: 'Cinematographer' }
+];
+const ROLE_PATH = ROLES.map(r => 'wdt:' + r.prop).join('|');
+// Binds each credit of the film ?f: the statement ?st, the person ?a and the role key ?role.
+const CREDIT_PATTERN = `
+  VALUES (?p ?ps ?role) { ${ROLES.map(r => `(p:${r.prop} ps:${r.prop} "${r.key}")`).join(' ')} }
+  ?f ?p ?st . ?st ?ps ?a .`;
+const roleIndex = key => ROLES.findIndex(r => r.key === key);
+const isCast = p => p.roles?.includes('cast');
+// Crew roles as text, e.g. "Director, Writer". Cast is not shown because it is the default.
+const crewLabel = p => (p.roles || []).filter(k => k !== 'cast')
+  .sort((a, b) => roleIndex(a) - roleIndex(b)).map(k => ROLES[roleIndex(k)].label).join(', ');
 
 const state = {
   movie: null,             // {id, title, year, imdb} — movie mode
@@ -305,14 +327,14 @@ async function searchMovies(text) {
   });
 }
 
-// People who are credited as a cast member of at least one thing.
+// People who have at least one credit in one of the ROLES.
 async function searchPeople(text) {
   const ids = await searchIds(text, 'haswbstatement:P31=Q5');
   if (!ids.length) return [];
   const rows = await sparql(`
     SELECT ?a ?aLabel (COUNT(DISTINCT ?f) AS ?credits) (MIN(YEAR(?b)) AS ?born) (SAMPLE(?desc) AS ?about) WHERE {
       VALUES ?a { ${ids.map(id => 'wd:' + id).join(' ')} }
-      ?f wdt:P161 ?a .
+      ?f ${ROLE_PATH} ?a .
       OPTIONAL { ?a wdt:P569 ?b }
       OPTIONAL { ?a schema:description ?desc FILTER(LANG(?desc) = "en") }
       SERVICE wikibase:label { bd:serviceParam wikibase:language "${LANG}". }
@@ -391,6 +413,10 @@ const personFromRow = r => ({
 });
 // Billing order; Wikidata often lacks it, so better-known actors (more sitelinks) break ties.
 const byBilling = (a, b) => a.order - b.order || b.links - a.links;
+// Cast first, then crew in ROLES order. A person with a cast role sorts with the cast.
+const byCredit = (a, b) => Math.min(...a.roles.map(roleIndex)) - Math.min(...b.roles.map(roleIndex)) || byBilling(a, b);
+const creditFromRow = r => ({ roles: r.roles.value.split(' '),
+  order: r.order ? +r.order.value : Infinity, links: +(r.links?.value || 0) });
 
 // keep: actorId -> color slot for actors to carry over (and keep their colors)
 // if they appear in this movie's cast. autoSelect also ticks the top-billed TOP_N.
@@ -408,21 +434,21 @@ async function loadMovie(m, keep = new Map(), autoSelect = true) {
   render();
   try {
     const rows = await sparql(`
-      SELECT ?a ?aLabel (MIN(xsd:integer(?ord)) AS ?order) (SAMPLE(?sl) AS ?links) ${PERSON_FIELDS} WHERE {
-        wd:${m.id} p:P161 ?st . ?st ps:P161 ?a .
+      SELECT ?a ?aLabel (GROUP_CONCAT(DISTINCT ?role) AS ?roles) (MIN(xsd:integer(?ord)) AS ?order) (SAMPLE(?sl) AS ?links) ${PERSON_FIELDS} WHERE {
+        BIND(wd:${m.id} AS ?f)
+        ${CREDIT_PATTERN}
         OPTIONAL { ?st pq:P1545 ?ord }
         OPTIONAL { ?a wikibase:sitelinks ?sl }
         ${PERSON_PATTERNS}
         SERVICE wikibase:label { bd:serviceParam wikibase:language "${LANG}". }
       } GROUP BY ?a ?aLabel`);
     if (nav !== navId) return;
-    state.cast = rows.map(r => ({ ...personFromRow(r), order: r.order ? +r.order.value : Infinity, links: +(r.links?.value || 0) }))
-      .sort(byBilling);
+    state.cast = rows.map(r => ({ ...personFromRow(r), ...creditFromRow(r) })).sort(byCredit);
     state.selected.clear();
     for (const a of state.cast) if (keep.has(a.id)) state.selected.set(a.id, keep.get(a.id));
-    renderCast(`Cast · ${state.cast.length}`);
+    renderCast(`Cast · ${state.cast.filter(isCast).length}`);
     const ids = [...state.selected.keys()];
-    if (autoSelect) ids.push(...state.cast.slice(0, TOP_N).map(a => a.id).filter(id => !ids.includes(id)));
+    if (autoSelect) ids.push(...state.cast.filter(isCast).slice(0, TOP_N).map(a => a.id).filter(id => !ids.includes(id)));
     await Promise.all(ids.map(id => select(id, true)));
     syncUrl();
     render();
@@ -444,13 +470,23 @@ function renderCast(title) {
       <button data-act="clear">Clear</button>
     </div>`;
   // In actor mode the list starts with the focused actor, so "top N" means the N after them.
-  c.querySelector('[data-act=top]').onclick = () => { state.cast.slice(0, TOP_N + (state.focus ? 1 : 0)).forEach(a => select(a.id, true)); };
+  // In movie mode "top N" means the top-billed cast, not the crew.
+  const topPicks = () => state.focus ? state.cast.slice(0, TOP_N + 1) : state.cast.filter(isCast).slice(0, TOP_N);
+  c.querySelector('[data-act=top]').onclick = () => { topPicks().forEach(a => select(a.id, true)); };
   c.querySelector('[data-act=clear]').onclick = () => { [...state.selected.keys()].forEach(id => select(id, false)); };
+  let crewShown = false;
   for (const a of state.cast) {
+    // Movie mode: the crew follows the cast under its own heading.
+    if (!state.focus && !isCast(a) && !crewShown) {
+      crewShown = true;
+      c.insertAdjacentHTML('beforeend', `<h2 class="crew-head">Crew · ${state.cast.filter(p => !isCast(p)).length}</h2>`);
+    }
+    const roles = a.id === state.focus?.person.id ? '' : crewLabel(a);
     const row = document.createElement('label');
     row.className = 'cast-item' + (a.id === state.focus?.person.id ? ' focus' : '');
     row.dataset.id = a.id;
-    row.innerHTML = `<input type="checkbox"><span class="swatch"></span><span class="name">${esc(a.name)}</span><span class="spin"></span>`
+    row.innerHTML = `<input type="checkbox"><span class="swatch"></span><span class="name">${esc(a.name)}`
+      + (roles ? `<small class="roles">${esc(roles)}</small>` : '') + `</span><span class="spin"></span>`
       + (a.shared ? `<span class="n" title="films together">×${a.shared}</span>` : '')
       + (a.id === state.focus?.person.id ? '' : gotoButton(`Go to ${a.name}’s filmography`));
     row.querySelector('input').onchange = e => select(a.id, e.target.checked);
@@ -496,10 +532,11 @@ async function getFilmography(id) {
 // an instance of television program (Q15416) or a subclass. A blocklist of TV types
 // misses Wikidata's long tail (e.g. 325 "Saturday Night Live sketch" items for
 // Cecily Strong), and "television special" is itself a subclass of film.
+// The filmography includes every credit in ROLES, so a director's films show too.
 async function fetchFilmography(actorId) {
   const rows = await sparql(`
     SELECT ?f ?fLabel (MIN(YEAR(?d)) AS ?year) (SAMPLE(?i) AS ?imdb) (SAMPLE(?film) AS ?isFilm) WHERE {
-      ?f wdt:P161 wd:${actorId} .
+      ?f ${ROLE_PATH} wd:${actorId} .
       BIND(EXISTS { ?f wdt:P31/wdt:P279* wd:Q11424 } && !EXISTS { ?f wdt:P31/wdt:P279* wd:Q15416 } AS ?film)
       OPTIONAL { ?f wdt:P577 ?d }
       OPTIONAL { ?f wdt:P345 ?i }
@@ -521,15 +558,15 @@ async function fetchPeople(ids) {
   return rows.map(personFromRow);
 }
 
-// Casts for many films at once (one query per 100 films), cached per film.
+// The people (cast and crew) of many films at once (one query per 100 films), cached per film.
 async function getCasts(filmIds) {
   const missing = filmIds.filter(id => !state.casts.has(id));
   const chunks = d3.range(0, missing.length, 100).map(i => missing.slice(i, i + 100));
   await Promise.all(chunks.map(async chunk => {
     const rows = await sparql(`
-      SELECT ?f ?a ?aLabel (MIN(xsd:integer(?ord)) AS ?order) (SAMPLE(?sl) AS ?links) WHERE {
+      SELECT ?f ?a ?aLabel (GROUP_CONCAT(DISTINCT ?role) AS ?roles) (MIN(xsd:integer(?ord)) AS ?order) (SAMPLE(?sl) AS ?links) WHERE {
         VALUES ?f { ${chunk.map(id => 'wd:' + id).join(' ')} }
-        ?f p:P161 ?st . ?st ps:P161 ?a .
+        ${CREDIT_PATTERN}
         OPTIONAL { ?st pq:P1545 ?ord }
         OPTIONAL { ?a wikibase:sitelinks ?sl }
         SERVICE wikibase:label { bd:serviceParam wikibase:language "${LANG}". }
@@ -537,7 +574,7 @@ async function getCasts(filmIds) {
     const byFilm = d3.group(rows, r => qid(r.f.value));
     for (const id of chunk) {
       state.casts.set(id, (byFilm.get(id) || []).map(r => ({ id: qid(r.a.value), name: r.aLabel.value,
-        order: r.order ? +r.order.value : Infinity, links: +(r.links?.value || 0) })).sort(byBilling));
+        ...creditFromRow(r) })).sort(byCredit));
     }
   }));
 }
@@ -550,7 +587,7 @@ async function focusActor(id, autoSelect = true) {
   positions.clear();
   state.movie = null;
   state.selected.clear();
-  $('#movie').innerHTML = '<p class="muted">Loading actor…</p>';
+  $('#movie').innerHTML = '<p class="muted">Loading person…</p>';
   $('#cast').innerHTML = '';
   render();
   try {
@@ -558,7 +595,7 @@ async function focusActor(id, autoSelect = true) {
     // Only load casts for the credits we'll show; TV-heavy actors have hundreds.
     const filmsOnly = $('#films-only').checked;
     const counted = films.filter(f => !(filmsOnly && f.isTv));
-    $('#movie').innerHTML = `<p class="muted">Loading the casts of ${counted.length} ${filmsOnly ? 'films' : 'credits'}…</p>`;
+    $('#movie').innerHTML = `<p class="muted">Loading the cast and crew of ${counted.length} ${filmsOnly ? 'films' : 'credits'}…</p>`;
     await getCasts(counted.map(f => f.id));
     if (nav !== navId) return;
 
@@ -568,6 +605,8 @@ async function focusActor(id, autoSelect = true) {
         if (c.id === id) continue;
         const t = tally.get(c.id) || { ...c, shared: 0 };
         t.shared++;
+        // A collaborator can have different roles on different films: keep all of them.
+        t.roles = [...new Set([...t.roles, ...c.roles])];
         tally.set(c.id, t);
       }
     }
@@ -588,7 +627,7 @@ async function focusActor(id, autoSelect = true) {
           <div class="muted">${counted.length} ${filmsOnly ? 'films' : 'credits'}</div>
         </div>
       </div>`;
-    renderCast(`Co-stars · ranked by films together`);
+    renderCast(`Collaborators · ranked by films together`);
     // Focused actor first (slot 0), then the top co-stars.
     const ids = [id, ...(autoSelect ? coStars.slice(0, TOP_N).map(c => c.id) : [])];
     await Promise.all(ids.map(a => select(a, true)));
@@ -1038,7 +1077,7 @@ function hideTip() { $('#tooltip').style.display = 'none'; }
 function renderShared(films, actorCount) {
   const el = $('#shared');
   if (actorCount < 2) {
-    el.innerHTML = '<p class="muted">Select two or more actors to see the films they share.</p>';
+    el.innerHTML = '<p class="muted">Select two or more people to see the films they share.</p>';
     return;
   }
   const shared = films.filter(f => f.actors.length > 1)
